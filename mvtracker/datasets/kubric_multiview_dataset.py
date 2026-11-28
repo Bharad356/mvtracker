@@ -156,6 +156,7 @@ class KubricMultiViewDataset(torch.utils.data.Dataset):
         }
         if training:
             kubric_kwargs["virtual_dataset_size"] = fabric.world_size * (training_args.trainer.num_steps + 1000)
+            kubric_kwargs["temporal_order"] = getattr(training_args.datasets.train, "temporal_order", "forward")
         if training or overfit_on_train:
             kubric_kwargs["data_root"] = (
                 os.path.join(training_args.datasets.root, "kubric-multiview", "train")
@@ -244,6 +245,7 @@ class KubricMultiViewDataset(torch.utils.data.Dataset):
             max_tracks_to_preload=18000,
             perform_sanity_checks=False,
             use_cached_tracks=False,
+            temporal_order="forward",
     ):
         super(KubricMultiViewDataset, self).__init__()
 
@@ -260,6 +262,9 @@ class KubricMultiViewDataset(torch.utils.data.Dataset):
                 self.supported_duster_views_sets = [self.duster_views]
 
         self.seq_len = seq_len
+        if temporal_order not in ("forward", "reverse", "both"):
+            raise ValueError(f"Invalid temporal_order {temporal_order!r}. Expected forward, reverse, or both.")
+        self.temporal_order = temporal_order
         self.num_views = num_views
         self.traj_per_sample = traj_per_sample
         self.sample_vis_1st_frame = sample_vis_1st_frame
@@ -271,7 +276,6 @@ class KubricMultiViewDataset(torch.utils.data.Dataset):
 
         self.perform_sanity_checks = perform_sanity_checks
         self.use_cached_tracks = use_cached_tracks
-        self.cache_name = self._cache_key()
         self.max_tracks_to_preload = max_tracks_to_preload
         if self.traj_per_sample is not None and self.max_tracks_to_preload is not None:
             assert self.traj_per_sample <= self.max_tracks_to_preload, "We need to preload more tracks than we sample."
@@ -428,7 +432,7 @@ class KubricMultiViewDataset(torch.utils.data.Dataset):
 
         self.getitem_calls = 0
 
-    def _cache_key(self):
+    def _cache_key(self, temporal_order="forward"):
         name = f"cachedtracks--seed{self.seed}-dynamic{self.ratio_dynamic}-verydynamic-{self.ratio_very_dynamic}"
         if self.views_to_return is not None:
             name += f"-views{'_'.join(map(str, self.views_to_return))}"
@@ -440,6 +444,8 @@ class KubricMultiViewDataset(torch.utils.data.Dataset):
             name += f"-t{self.seq_len}"
         if self.sample_vis_1st_frame:
             name += f"-sample_vis_1st_frame"
+        if temporal_order == "reverse":
+            name += "-reverse"
         return name + "--v1"  # bump this if you change the selection policy
 
     def __len__(self):
@@ -755,20 +761,37 @@ class KubricMultiViewDataset(torch.utils.data.Dataset):
             traj_3d_repro = pix2cam(pix2cam_xyz, pix2cam_intr).numpy()
             assert np.allclose(traj3d_camera, traj_3d_repro, atol=0.1)
 
-        # If the video is too long, randomly crop self.seq_len frames
+        # Draw from the worker's advancing CPU RNG, since the scene RNGs are reset on each visit.
+        temporal_order = self.temporal_order
+        if temporal_order == "both":
+            temporal_order = ("forward", "reverse")[torch.randint(2, (), device="cpu").item()]
+
+        # Pick the same contiguous window regardless of direction, then order its frames.
+        start_ind = 0
         if self.seq_len < n_frames:
             start_ind = rnd_np.choice(n_frames - self.seq_len, 1)[0]
-            rgbs = rgbs[:, start_ind: start_ind + self.seq_len]
-            depths = depths[:, start_ind: start_ind + self.seq_len]
-            segs = segs[:, start_ind: start_ind + self.seq_len]
+        if self.seq_len < n_frames or temporal_order == "reverse":
+            end_ind = start_ind + self.seq_len
+            if temporal_order == "reverse":
+                # Integer indexing keeps negative strides out of torch.from_numpy().
+                frame_indices = np.arange(end_ind - 1, start_ind - 1, -1)
+            else:
+                frame_indices = slice(start_ind, end_ind)
+            rgbs = rgbs[:, frame_indices]
+            depths = depths[:, frame_indices]
+            segs = segs[:, frame_indices]
             if feats is not None:
-                feats = feats[:, start_ind: start_ind + self.seq_len]
-            intrs = intrs[:, start_ind: start_ind + self.seq_len]
-            extrs = extrs[:, start_ind: start_ind + self.seq_len]
-            traj2d = traj2d[:, start_ind: start_ind + self.seq_len]
-            visibility = visibility[:, start_ind: start_ind + self.seq_len]
-            traj3d_camera = traj3d_camera[:, start_ind: start_ind + self.seq_len]
-            traj3d_world = traj3d_world[start_ind: start_ind + self.seq_len]
+                feats = feats[:, frame_indices]
+            if novel_rgbs is not None:
+                novel_rgbs = novel_rgbs[:, frame_indices]
+                novel_intrs = novel_intrs[:, frame_indices]
+                novel_extrs = novel_extrs[:, frame_indices]
+            intrs = intrs[:, frame_indices]
+            extrs = extrs[:, frame_indices]
+            traj2d = traj2d[:, frame_indices]
+            visibility = visibility[:, frame_indices]
+            traj3d_camera = traj3d_camera[:, frame_indices]
+            traj3d_world = traj3d_world[frame_indices]
             n_frames = self.seq_len
 
         # Add the z value to the traj2d
@@ -851,7 +874,7 @@ class KubricMultiViewDataset(torch.utils.data.Dataset):
         # Track selection
         cache_root = os.path.join(self.data_root, self.seq_names[index], "cache")
         os.makedirs(cache_root, exist_ok=True)
-        cache_file = os.path.join(cache_root, f"{self.cache_name}.npz")
+        cache_file = os.path.join(cache_root, f"{self._cache_key(temporal_order)}.npz")
 
         # Check if we can use cached tracks
         use_cache = bool(self.use_cached_tracks) and os.path.isfile(cache_file)

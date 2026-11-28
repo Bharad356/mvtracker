@@ -12,6 +12,7 @@ datasets:
     name: kubric-multiview-v3-training
     batch_size: 1
     sequence_len: 24                # frames per sequence
+    temporal_order: forward         # forward, reverse, or both (50/50 per sample)
     traj_per_sample: 2048           # number of 3D points/trajectories per sample
     max_videos: null                # takes all training videos by default
     kubric_max_depth: 24

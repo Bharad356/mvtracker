@@ -509,6 +509,7 @@ def main(cfg: DictConfig):
                 enable_cropping_augs=cfg.augmentations.cropping,
 
                 seq_len=seq_len,
+                temporal_order=getattr(cfg.datasets.train, "temporal_order", "forward"),
                 static_cropping=static_cropping,
                 max_videos=max_videos,
             )
